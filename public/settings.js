@@ -183,9 +183,15 @@ async function registerPasskey() {
         
         if (!data.success) { showToast(data.message || "Failed to start passkey registration."); return; }
 
+        const b64ToUint8 = (b64) => new Uint8Array(atob(b64.replace(/-/g, '+').replace(/_/g, '/')).split('').map(c => c.charCodeAt(0)));
+        const uint8ToB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+
         const options = data.options;
-        options.challenge = new Uint8Array(atob(options.challenge.replace(/-/g, '+').replace(/_/g, '/')).split('').map(c => c.charCodeAt(0)));
-        options.user.id = new Uint8Array(atob(options.user.id.replace(/-/g, '+').replace(/_/g, '/')).split('').map(c => c.charCodeAt(0)));
+        options.challenge = b64ToUint8(options.challenge);
+        options.user.id = b64ToUint8(options.user.id);
+        if (Array.isArray(options.excludeCredentials)) {
+            options.excludeCredentials = options.excludeCredentials.map(c => ({ ...c, id: b64ToUint8(c.id) }));
+        }
         
         const credential = await navigator.credentials.create({ publicKey: options });
 
@@ -193,12 +199,13 @@ async function registerPasskey() {
             method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
             body: JSON.stringify({
                 id: credential.id,
-                rawId: btoa(String.fromCharCode(...new Uint8Array(credential.rawId))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''),
+                rawId: uint8ToB64(credential.rawId),
                 response: {
-                    clientDataJSON: btoa(String.fromCharCode(...new Uint8Array(credential.response.clientDataJSON))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''),
-                    attestationObject: btoa(String.fromCharCode(...new Uint8Array(credential.response.attestationObject))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '')
+                    clientDataJSON: uint8ToB64(credential.response.clientDataJSON),
+                    attestationObject: uint8ToB64(credential.response.attestationObject)
                 },
-                type: credential.type
+                type: credential.type,
+                clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {}
             })
         });
 

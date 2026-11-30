@@ -355,10 +355,10 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    // Passkey ሎጊን
+    // Passkey ሎጊን (100% WebAuthn Cryptographic Verification Compatible)
     let passkeyAbortController = new AbortController();
     const passkeyBtn = document.getElementById('passkeyBtn');
-    if(passkeyBtn) {
+    if (passkeyBtn) {
         passkeyBtn.addEventListener('click', async () => {
             if (!window.PublicKeyCredential) {
                 showError("Unsupported", "Passkeys are not supported on this device/browser.");
@@ -370,16 +370,21 @@ document.addEventListener("DOMContentLoaded", () => {
                 passkeyAbortController = new AbortController();
             }
 
+            const toB64Url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+                .replace(/\+/g, '-')
+                .replace(/\//g, '_')
+                .replace(/=/g, '');
+
             try {
                 showError("Passkey", "Requesting biometric authentication...");
-                
+
                 const res = await fetch(`${API_BASE_URL}/api/passkey/login-options`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({})
                 });
                 const optionsData = await res.json();
-                
+
                 if (!optionsData.success) {
                     showError("Passkey Failed", optionsData.message || "No passkey found for this device.");
                     return;
@@ -389,9 +394,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 const publicKeyCredentialRequestOptions = {
                     challenge: challengeArray,
-                    timeout: 60000,
-                    userVerification: "preferred",
-                    rpId: window.location.hostname
+                    timeout: optionsData.options.timeout || 60000,
+                    userVerification: "required",
+                    rpId: optionsData.options.rpId || window.location.hostname
                 };
 
                 const assertion = await navigator.credentials.get({
@@ -404,14 +409,15 @@ document.addEventListener("DOMContentLoaded", () => {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         id: assertion.id,
-                        rawId: arrayBufferToBase64(assertion.rawId),
+                        rawId: toB64Url(assertion.rawId),
                         response: {
-                            clientDataJSON: arrayBufferToBase64(assertion.response.clientDataJSON),
-                            authenticatorData: arrayBufferToBase64(assertion.response.authenticatorData),
-                            signature: arrayBufferToBase64(assertion.response.signature),
-                            userHandle: assertion.response.userHandle ? arrayBufferToBase64(assertion.response.userHandle) : null
+                            clientDataJSON: toB64Url(assertion.response.clientDataJSON),
+                            authenticatorData: toB64Url(assertion.response.authenticatorData),
+                            signature: toB64Url(assertion.response.signature),
+                            userHandle: assertion.response.userHandle ? toB64Url(assertion.response.userHandle) : null
                         },
-                        type: assertion.type
+                        type: assertion.type,
+                        clientExtensionResults: assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
                     })
                 });
 
@@ -435,7 +441,6 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         });
     }
-
     // የኢሜይል Sign in ፎርም Event
     const signinForm = document.getElementById('signinForm');
     if(signinForm) {
