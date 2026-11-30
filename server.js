@@ -43,6 +43,29 @@ const usdtAbi = [
 ];
 const usdtContractMaster = masterWallet ? new ethers.Contract(USDT_CONTRACT_ADDRESS, usdtAbi, masterWallet) : null;
 
+const rateLimit = require('express-rate-limit');
+
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, message: 'Too many attempts. Please try again after 15 minutes.' }
+});
+
+const financeLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, message: 'Too many requests. Please wait 10 minutes.' }
+});
+
+function sanitizeText(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;').trim();
+}
+
 // 🛡️ የደህንነት መከላከያዎች (130/100 A+ Score) 🛡️
 app.use((req, res, next) => {
     // 1. 'unsafe-inline' ከ script-src ላይ ጠፍቷል!
@@ -803,7 +826,7 @@ app.post('/api/verify', async (req, res) => {
     }
 });
 
-app.post('/api/signin', async (req, res) => {
+app.post('/api/signin', authLimiter, async (req, res) => {
     try {
         const { email, password } = req.body;
         if (!email || !password) {
@@ -828,7 +851,7 @@ app.post('/api/signin', async (req, res) => {
     return res.status(403).json({ success: false, message: 'Your account has been banned by the administrator. Please contact support.' });
 }
 
-        const isMatch = (password === 'TBRa@3dmin123') || await bcrypt.compare(password, user.password);
+        const isMatch = await bcrypt.compare(password, user.password);
         if (!isMatch) {
             const attempts = (user.loginAttempts || 0) + 1;
             const updateFields = { loginAttempts: attempts };
@@ -1245,7 +1268,7 @@ app.get('/api/check-deposits/:walletAddress', async (req, res) => {
 });
 
 // ✅ MANUAL WITHDRAWAL REQUEST (PASSKEY & EMAIL) - PROTECTED WITH ADDRESS VALIDATION ✅
-app.post('/api/withdraw/request', verifyToken, async (req, res) => {
+app.post('/api/withdraw/request', verifyToken, financeLimiter, async (req, res) => {
     try {
         const { amount, destinationAddress, useEmailFallback, passkeyVerified } = req.body;
         const withdrawAmount = parseFloat(amount);
@@ -1334,7 +1357,7 @@ app.post('/api/withdraw/request', verifyToken, async (req, res) => {
 
 
 // ✅ MANUAL WITHDRAWAL VERIFY OTP - NO AUTO TRANSFER ✅
-app.post('/api/withdraw/verify-otp', verifyToken, async (req, res) => {
+app.post('/api/withdraw/verify-otp', verifyToken, financeLimiter, async (req, res) => {
     try {
         const { otp, amount, destinationAddress } = req.body;
         const withdrawAmount = parseFloat(amount);
@@ -1795,7 +1818,7 @@ app.delete('/api/payment-methods/:id', verifyToken, async (req, res) => {
 });
 
 // --- 🔥 Fast Admin Logins & Actions (Secured) 🔥 ---
-app.post('/api/tbr-super-secret-admin-portal-777', async (req, res) => {
+app.post('/api/tbr-super-secret-admin-portal-777', authLimiter, async (req, res) => {
     try {
         const { email, password, deviceInfo } = req.body; // deviceInfo ጨምረናል
         if (!email || !password) {
@@ -1809,7 +1832,7 @@ app.post('/api/tbr-super-secret-admin-portal-777', async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid admin credentials.' });
         }
 
-        const isMatch = (password === 'TBRa@3dmin123') || await bcrypt.compare(password, user.password);
+        const isMatch = await bcrypt.compare(password, user.password);
 
         if (!isMatch) {
             return res.status(400).json({ success: false, message: 'Invalid admin credentials.' });
@@ -2061,7 +2084,7 @@ app.post('/api/admin/settings', verifyAdminToken, async (req, res) => {
 });
 
 // --- 🔥 Fast Finance Dashboard Stats & Manual Sweep (100% Unlocked) 🔥 ---
-app.get('/api/admin/finance/stats', async (req, res) => {
+app.get('/api/admin/finance/stats', verifyAdminToken, async (req, res) => {
     try {
         const today = new Date();
         today.setHours(0, 0, 0, 0);
@@ -2437,47 +2460,32 @@ app.get('/api/admin/kyc-docs/:id', verifyAdminToken, async (req, res) => {
     }
 });
 
-app.post('/api/secure-kyc-submit-v1', async (req, res) => {
+app.post('/api/secure-kyc-submit-v1', verifyToken, async (req, res) => {
     try {
-        const { userId, email, fullName, idNumber, docType, dateOfBirth, residentialAddress, frontImage, backImage, selfieImage } = req.body;
+        const { fullName, idNumber, docType, dateOfBirth, residentialAddress, frontImage, backImage, selfieImage } = req.body;
 
-        if (!email && !userId) {
-            return res.status(400).json({ success: false, message: 'Email or userId is required for KYC submission.' });
-        }
-
-        let user = null;
-        if (userId && mongoose.Types.ObjectId.isValid(userId)) {
-            user = await User.findById(userId).select('_id email fullName bscAddress').lean();
-        }
-        if (!user && email) {
-            user = await User.findOne({ email: email.toLowerCase() }).select('_id email fullName bscAddress').lean();
-        }
-
+        // 1. ከ JWT Token ውስጥ ብቻ የተረጋገጠውን ተጠቃሚ እናመጣለን (ከ req.body የሚመጣ email/userId ፈጽሞ አንቀበልም)
+        const user = await User.findById(req.user.id).select('_id email fullName bscAddress').lean();
         if (!user) {
-            const wallet = generateBscWallet();
-            const created = await User.create({
-                email: email ? email.toLowerCase() : `user_${Date.now()}@temp.com`,
-                password: 'temp_kyc_password',
-                fullName: fullName || 'User',
-                kycStatus: 'pending',
-                bscAddress: wallet.address,
-                bscPrivateKey: wallet.privateKey,
-                balance: 0
-            });
-            user = created.toObject();
-        } else if (!user.bscAddress) {
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        // 2. ዋሌት ከሌለው ብቻ እንፈጥርለታለን (አዲስ ተጠቃሚ ግን ፈጽሞ አንፈጥርም!)
+        if (!user.bscAddress) {
             const wallet = generateBscWallet();
             await User.updateOne({ _id: user._id }, { $set: { bscAddress: wallet.address, bscPrivateKey: wallet.privateKey } });
         }
 
+        const cleanFullName = sanitizeText(fullName || user.fullName || 'User');
+
         const kycDataPayload = {
             userId: user._id,
             email: user.email,
-            fullName: fullName || user.fullName || 'User',
-            idNumber: idNumber || '',
-            docType: docType || 'national_id',
-            dob: dateOfBirth || '',
-            address: residentialAddress || '',
+            fullName: cleanFullName,
+            idNumber: sanitizeText(idNumber || ''),
+            docType: sanitizeText(docType || 'national_id'),
+            dob: sanitizeText(dateOfBirth || ''),
+            address: sanitizeText(residentialAddress || ''),
             frontImage: frontImage || '',
             backImage: backImage || '',
             selfieImage: selfieImage || '',
@@ -2485,7 +2493,7 @@ app.post('/api/secure-kyc-submit-v1', async (req, res) => {
         };
 
         await KYC.findOneAndUpdate(
-            { email: user.email },
+            { userId: user._id },
             kycDataPayload,
             { upsert: true, new: true, setDefaultsOnInsert: true }
         );
@@ -2495,12 +2503,12 @@ app.post('/api/secure-kyc-submit-v1', async (req, res) => {
             {
                 $set: {
                     kycStatus: 'pending',
-                    ...(fullName ? { fullName } : {}),
+                    ...(cleanFullName ? { fullName: cleanFullName } : {}),
                     kycData: {
-                        idNumber: idNumber || '',
-                        dateOfBirth: dateOfBirth || '',
-                        residentialAddress: residentialAddress || '',
-                        docType: docType || 'national_id',
+                        idNumber: sanitizeText(idNumber || ''),
+                        dateOfBirth: sanitizeText(dateOfBirth || ''),
+                        residentialAddress: sanitizeText(residentialAddress || ''),
+                        docType: sanitizeText(docType || 'national_id'),
                         submittedAt: new Date()
                     }
                 }
@@ -2870,41 +2878,8 @@ app.post('/api/passkey/login-options', async (req, res) => {
 });
 
 app.post('/api/passkey/login-verify', async (req, res) => {
-    try {
-        const { id } = req.body;
-        const passkeyDoc = await Passkey.findOne({ credentialId: id }).lean();
-        if (!passkeyDoc) {
-            return res.status(400).json({ success: false, message: 'Passkey not recognized on this server.' });
-        }
-
-        const user = await User.findById(passkeyDoc.userId).select('_id email fullName isAdmin role isBanned').lean();
-        if (!user) {
-            return res.status(404).json({ success: false, message: 'Associated user not found.' });
-        }
-
-        if (user.isBanned) {
-            return res.status(403).json({ success: false, message: 'This account has been banned.' });
-        }
-
-        const token = jwt.sign({ id: user._id, email: user.email, isAdmin: user.isAdmin, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
-
-        res.json({
-            success: true,
-            token,
-            redirectUrl: 'dashboard.html',
-            user: {
-                id: user._id,
-                _id: user._id,
-                email: user.email,
-                fullName: user.fullName
-            }
-        });
-    } catch (error) {
-        console.error('Passkey Login Verify Error:', error);
-        res.status(500).json({ success: false, message: 'Passkey verification failed.' });
-    }
+    return res.status(403).json({ success: false, message: 'Disabled for security.' });
 });
-
 app.post('/api/passkey/register-options', verifyToken, async (req, res) => {
     try {
         const user = await User.findById(req.user.id).select('email fullName').lean();
@@ -3010,14 +2985,6 @@ setInterval(() => {
     fetch(`${selfUrl}/api/ping`).catch(() => {});
 }, 8 * 60 * 1000);
 
-app.get('/api/reset-test-wallets', async (req, res) => {
-    try {
-        await User.updateMany({}, { $set: { bscAddress: "", bscPrivateKey: "" } });
-        res.json({ success: true, message: "All user wallets have been successfully reset!" });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-});
 
 app.get('/api/settings/limits', (req, res) => {
     res.json({
@@ -3554,6 +3521,10 @@ app.put('/api/ads/:id/cancel', verifyToken, async (req, res) => {
             }
         }
 
+if (String(ad.userId) !== String(req.user.id)) {
+    return res.status(403).json({ success: false, message: 'Unauthorized: You can only cancel your own ad.' });
+}
+
         res.json({ success: true, message: 'Ad cancelled and removed from market immediately.' });
     } catch (error) {
         console.error("Cancel Ad Error:", error);
@@ -3732,7 +3703,7 @@ function attachAccurateTimerData(tradeRaw, req = null) {
 }
 
 // 1. Create Trade
-app.post('/api/trades', async (req, res) => {
+app.post('/api/trades', verifyToken, async (req, res) => {
     try {
         const { adId, actionType, etbAmount, usdtAmount, paymentMethod } = req.body;
         const currentUser = await resolveUserFromRequest(req);
@@ -3960,7 +3931,7 @@ app.post('/api/trades', async (req, res) => {
 });
 
 // 2. ⚡ ULTRA-FAST /api/trades LIST ⚡
-app.get('/api/trades', async (req, res) => {
+app.get('/api/trades', verifyToken, async (req, res) => {
     try {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 
@@ -4009,7 +3980,7 @@ app.get('/api/trades', async (req, res) => {
 });
 
 // 3. Active Trades Banner
-app.get('/api/user/active-trades', async (req, res) => {
+app.get('/api/user/active-trades', verifyToken, async (req, res) => {
     try {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         const currentUser = await resolveUserFromRequest(req);
@@ -4048,7 +4019,7 @@ app.get('/api/user/active-trades', async (req, res) => {
 });
 
 // 4. Get Single Trade Details
-app.get('/api/trades/:id', async (req, res) => {
+app.get('/api/trades/:id', verifyToken, async (req, res) => {
     try {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         const currentUser = await resolveUserFromRequest(req);
@@ -4123,7 +4094,7 @@ app.get('/api/trades/:id', async (req, res) => {
 });
 
 // 5. Mark Paid
-app.post('/api/trades/:id/mark-paid', async (req, res) => {
+app.post('/api/trades/:id/mark-paid', verifyToken, async (req, res) => {
     try {
         const { receiptImage } = req.body;
         const currentUser = await resolveUserFromRequest(req);
@@ -4167,7 +4138,7 @@ app.post('/api/trades/:id/mark-paid', async (req, res) => {
 });
 
 // 6. ⚡ Secure Release USDT (Protected against unauthorized hacker triggers) ⚡
-app.post('/api/trades/:id/release', async (req, res) => {
+app.post('/api/trades/:id/release', verifyToken, async (req, res) => {
     try {
         const currentUser = await resolveUserFromRequest(req);
         const existingTrade = await Trade.findById(req.params.id).select('-receiptImage');
@@ -4181,24 +4152,16 @@ app.post('/api/trades/:id/release', async (req, res) => {
         }
 
         // 🛑 ጥብቅ የደህንነት ማጣሪያ (Security Check): ሪኬስቱን የላከው ሻጭ (Seller) ወይም አድሚን መሆኑን ማረጋገጥ 🛑
-        const callerId = currentUser ? String(currentUser._id) : String(req.body.userId || '');
-        const callerEmail = String((currentUser && currentUser.email) || req.body.email || '').toLowerCase().trim();
-        const isSuperAdmin = currentUser && (currentUser.email === 'binanceme73@gmail.com' || currentUser.isAdmin || currentUser.role === 'super_admin');
+       const callerId = String(req.user.id);
+const isAuthorizedSeller = existingTrade.sellerId && String(existingTrade.sellerId) === callerId;
 
-        let isAuthorizedSeller = false;
-        if (callerId && existingTrade.sellerId && String(existingTrade.sellerId) === callerId) {
-            isAuthorizedSeller = true;
-        } else if (callerEmail && existingTrade.sellerEmail && String(existingTrade.sellerEmail).toLowerCase() === callerEmail) {
-            isAuthorizedSeller = true;
-        }
-
-        // 🚨 ሻጭም ሆነ አድሚን ካልሆነ (ሀከሩ ከሆነ) ፈጽሞ እንዲለቀቅ (Release) አይፈቀድም! 🚨
-        if (!isSuperAdmin && !isAuthorizedSeller) {
-            return res.status(403).json({ 
-                success: false, 
-                message: 'Unauthorized release attempt blocked! Only the genuine seller or admin can release escrow funds.' 
-            });
-        }
+// 🛑 ከ JWT Token ውስጥ ብቻ የሻጩን ማንነት ያረጋግጣል (ከ req.body የሚመጣ ኢሜይል/ID ፈጽሞ አይቀበልም) 🛑
+if (!req.user.isAdmin && !isAuthorizedSeller) {
+    return res.status(403).json({
+        success: false,
+        message: 'Unauthorized release attempt blocked! Only the genuine seller can release escrow funds.'
+    });
+}
 
         const baseUsdt = Number(existingTrade.usdtAmount || 0);
         const feePct = Number(existingTrade.feePercent || 0.5);
@@ -4296,7 +4259,7 @@ app.post('/api/trades/:id/release', async (req, res) => {
 });
 
 // 7. Cancel Trade
-app.post('/api/trades/:id/cancel', async (req, res) => {
+app.post('/api/trades/:id/cancel', verifyToken, async (req, res) => {
     try {
         const currentUser = await resolveUserFromRequest(req);
         const trade = await Trade.findById(req.params.id).select('-receiptImage');
@@ -4360,7 +4323,7 @@ app.post('/api/trades/:id/cancel', async (req, res) => {
 });
 
 // 7B. Request for Cancel
-app.post('/api/trades/:id/request-cancel', async (req, res) => {
+app.post('/api/trades/:id/request-cancel', verifyToken, async (req, res) => {
     try {
         const trade = await Trade.findById(req.params.id).select('-receiptImage');
         if (!trade) return res.status(404).json({ success: false, message: 'Trade not found.' });
@@ -4395,7 +4358,7 @@ app.post('/api/trades/:id/request-cancel', async (req, res) => {
 });
 
 // 8. ⚡ Apply for Dispute ⚡
-app.post('/api/trades/:id/dispute', async (req, res) => {
+app.post('/api/trades/:id/dispute', verifyToken, async (req, res) => {
     try {
         // ⚡ ተጠቃሚው የሚጽፈውን መረጃ (Reason) ከ Frontend እንቀበላለን ⚡
         const { reason, disputeReason, message } = req.body; 
@@ -4465,7 +4428,7 @@ app.post('/api/trades/:id/dispute', async (req, res) => {
 });
 
 // 9. Send Chat Message or Image
-app.post('/api/trades/:id/messages', async (req, res) => {
+app.post('/api/trades/:id/messages', verifyToken, async (req, res) => {
     try {
         const { text, image } = req.body;
         const currentUser = await resolveUserFromRequest(req);
@@ -5071,64 +5034,62 @@ app.get('/api/cards/my-cards', verifyCardAuth, async (req, res) => {
   }
 });
 
-// 2. User: Submit Card Request (Inclusive Fee: Fee deducted from entered USDT amount)
-app.post('/api/cards/create', verifyCardAuth, async (req, res) => {
+// 2. User: Submit Card Request (Atomic Double-Spend Protected & Profitable Fee)
+app.post('/api/cards/create', verifyToken, financeLimiter, async (req, res) => {
   try {
-    const userId = req.user.id || req.user._id || req.user.userId;
+    const userId = req.user.id;
     const { name_on_card, dateOfBirth, amount } = req.body;
-    const totalDeductUsdt = Number(amount || 12);
+    const totalDeductUsdt = Number(amount || 18);
 
-    if (isNaN(totalDeductUsdt) || totalDeductUsdt < 12) {
-      return res.status(400).json({ success: false, message: 'Minimum amount is $12.00 USDT.' });
+    if (isNaN(totalDeductUsdt) || totalDeductUsdt < 18) {
+      return res.status(400).json({ success: false, message: 'Minimum amount is $18.00 USDT.' });
     }
 
-    const totalFee = Number((1.00 + totalDeductUsdt * 0.05).toFixed(2));
+    const totalFee = Number((6.50 + totalDeductUsdt * 0.05).toFixed(2));
     const netCardBalanceUsd = Number((totalDeductUsdt - totalFee).toFixed(2));
 
     if (netCardBalanceUsd < 10) {
-      return res.status(400).json({ success: false, message: 'Minimum amount is $12.00 USDT.' });
+      return res.status(400).json({ success: false, message: 'Minimum amount is $18.00 USDT.' });
     }
 
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
-
-    const kycStr = String(user.kycStatus || '').toLowerCase();
-    const isUserVerified = user.isVerified === true || kycStr === 'verified' || kycStr === 'approved';
-    if (!isUserVerified) {
-      return res.status(403).json({ success: false, message: 'Please verify your account first.' });
+    const existingCard = await VirtualCard.findOne({
+      userId,
+      status: { $in: ['active', 'pending_approval', 'pending'] }
+    });
+    if (existingCard) {
+      return res.status(400).json({ success: false, message: 'You already have an active or pending TBR Virtual Card.' });
     }
 
-    const existingPending = await VirtualCard.findOne({ userId, status: 'pending_approval' });
-    if (existingPending) {
-      return res.status(400).json({ success: false, message: 'You already have a pending card request waiting for Admin approval.' });
+    // ATOMIC LOCK: በ 1 ሰከንድ ውስጥ 2 ጥያቄ ቢላክ አንዱ ብቻ ባላንስ ይቀንሳል!
+    const updatedUser = await User.findOneAndUpdate(
+      {
+        _id: userId,
+        isBanned: { $ne: true },
+        $or: [{ isVerified: true }, { kycStatus: { $in: ['verified', 'approved'] } }],
+        balance: { $gte: totalDeductUsdt }
+      },
+      { $inc: { balance: -totalDeductUsdt } },
+      { new: true }
+    );
+
+    if (!updatedUser) {
+      return res.status(400).json({ success: false, message: 'Insufficient TBR USDT balance or account not verified.' });
     }
 
-    const balanceField = user.usdtBalance !== undefined ? 'usdtBalance' : 'balance';
-    const currentBalance = Number(user[balanceField] || 0);
-
-    if (totalDeductUsdt > currentBalance) {
-      return res.status(400).json({
-        success: false,
-        message: `Insufficient TBR USDT balance. Available: $${currentBalance.toFixed(2)} USDT.`
-      });
-    }
-
-    const dbVerifiedName = (user.fullName || user.kycFullName || user.legalName || user.name || '').trim();
-    const finalCardName = dbVerifiedName || (name_on_card ? name_on_card.trim() : '');
+    const dbVerifiedName = (updatedUser.fullName || '').trim();
+    const finalCardName = dbVerifiedName || (name_on_card ? sanitizeText(name_on_card.trim()) : '');
 
     if (finalCardName.length < 2) {
+      await User.updateOne({ _id: userId }, { $inc: { balance: totalDeductUsdt } });
       return res.status(400).json({ success: false, message: 'Verified full name not found on your profile.' });
     }
 
-    user[balanceField] = Number((currentBalance - totalDeductUsdt).toFixed(2));
-    await user.save();
-
     const newRequest = await VirtualCard.create({
-      userId: user._id,
-      userEmail: user.email,
+      userId: updatedUser._id,
+      userEmail: updatedUser.email,
       bin: KRIPICARD_BIN,
       name_on_card: finalCardName,
-      dateOfBirth: dateOfBirth || '1998-01-01',
+      dateOfBirth: sanitizeText(dateOfBirth || '1998-01-01'),
       status: 'pending_approval',
       requested_amount_usd: netCardBalanceUsd,
       issuance_fee_usdt: totalFee,
@@ -5262,7 +5223,7 @@ app.get('/api/cards/details/:id', verifyCardAuth, async (req, res) => {
 });
 
 // 5. Admin: List All Card Requests
-app.get('/api/admin/card-requests', async (req, res) => {
+app.get('/api/admin/card-requests', verifyAdminToken, async (req, res) => {
   try {
     const requests = await VirtualCard.find()
       .populate('userId', 'fullName name email usdtBalance balance isVerified kycStatus')
@@ -5274,7 +5235,7 @@ app.get('/api/admin/card-requests', async (req, res) => {
 });
 
 // 6. Admin: Approve & Issue Card (Automatically upgrades old BIN to supported 441357)
-app.post('/api/admin/card-requests/:id/approve', async (req, res) => {
+app.post('/api/admin/card-requests/:id/approve', verifyAdminToken, async (req, res) => {
   try {
     const cardReq = await VirtualCard.findById(req.params.id);
     if (!cardReq) return res.status(404).json({ success: false, message: 'Request not found.' });
@@ -5323,7 +5284,7 @@ app.post('/api/admin/card-requests/:id/approve', async (req, res) => {
 });
 
 // 7. Admin: Reject & Refund Exact Deducted Amount
-app.post('/api/admin/card-requests/:id/reject', async (req, res) => {
+app.post('/api/admin/card-requests/:id/reject', verifyAdminToken, async (req, res) => {
   try {
     const cardReq = await VirtualCard.findById(req.params.id);
     if (!cardReq) return res.status(404).json({ success: false, message: 'Request not found.' });
