@@ -2931,7 +2931,7 @@ app.post('/api/passkey/login-verify', authLimiter, async (req, res) => {
 
         const passkeyDoc = await Passkey.findOne({ credentialId: credential.id });
         if (!passkeyDoc) {
-            return res.status(400).json({ success: false, message: 'Passkey not recognized.' });
+            return res.status(400).json({ success: false, message: 'Passkey not found. Please register a new passkey in Settings.' });
         }
 
         const verification = await verifyAuthenticationResponse({
@@ -2940,7 +2940,7 @@ app.post('/api/passkey/login-verify', authLimiter, async (req, res) => {
             expectedOrigin: EXPECTED_ORIGINS,
             expectedRPID: RP_ID,
             authenticator: {
-                credentialID: Buffer.from(passkeyDoc.credentialId, 'base64url'),
+                credentialID: passkeyDoc.credentialId,
                 credentialPublicKey: Buffer.from(passkeyDoc.credentialPublicKey, 'base64url'),
                 counter: passkeyDoc.counter || 0
             },
@@ -2973,7 +2973,7 @@ app.post('/api/passkey/login-verify', authLimiter, async (req, res) => {
         });
     } catch (error) {
         console.error('Passkey Login Verify Error:', error);
-        res.status(403).json({ success: false, message: 'Passkey verification failed.' });
+        res.status(403).json({ success: false, message: error.message || 'Passkey verification failed.' });
     }
 });
 
@@ -2986,7 +2986,7 @@ app.post('/api/passkey/register-options', verifyToken, async (req, res) => {
         const options = await generateRegistrationOptions({
             rpName: RP_NAME,
             rpID: RP_ID,
-            userID: new TextEncoder().encode(String(user._id)),
+            userID: Buffer.from(String(user._id)),
             userName: user.email,
             userDisplayName: user.fullName || user.email,
             attestationType: 'none',
@@ -3004,7 +3004,7 @@ app.post('/api/passkey/register-options', verifyToken, async (req, res) => {
         res.json({ success: true, options });
     } catch (error) {
         console.error('Register Options Error:', error);
-        res.status(500).json({ success: false, message: 'Server error generating registration options.' });
+        res.status(500).json({ success: false, message: error.message || 'Server error generating registration options.' });
     }
 });
 
@@ -3051,7 +3051,7 @@ app.post('/api/passkey/register-verify', verifyToken, async (req, res) => {
         res.json({ success: true, message: 'Passkey registered successfully.' });
     } catch (error) {
         console.error('Register Verify Error:', error);
-        res.status(500).json({ success: false, message: 'Server error verifying passkey registration.' });
+        res.status(500).json({ success: false, message: error.message || 'Server error verifying passkey registration.' });
     }
 });
 
