@@ -27,6 +27,7 @@ const VirtualCard = require('./models/VirtualCard');
 const upload = multer({ dest: 'uploads/' });
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || 'tbr_exchange_secret_key_2026';
 
@@ -66,7 +67,7 @@ const authLimiter = rateLimit({
 
 const financeLimiter = rateLimit({
     windowMs: 10 * 60 * 1000,
-    max: 5,
+    max: 25,
     standardHeaders: true,
     legacyHeaders: false,
     message: { success: false, message: 'Too many requests. Please wait 10 minutes.' }
@@ -1278,26 +1279,38 @@ app.get('/api/check-deposits/:walletAddress', async (req, res) => {
     }
 });
 
-// ✅ MANUAL WITHDRAWAL REQUEST (PASSKEY & EMAIL) - PROTECTED WITH ADDRESS VALIDATION ✅
-app.post('/api/withdraw/request', verifyToken, financeLimiter, async (req, res) => {
+// ✅ MANUAL WITHDRAWAL REQUEST (PASSKEY & EMAIL) - FIXED PRECISION & RATE LIMIT ✅
+app.post('/api/withdraw/request', verifyToken, async (req, res) => {
     try {
         const { amount, destinationAddress, useEmailFallback, passkeyVerified } = req.body;
-        const withdrawAmount = parseFloat(amount);
+        const withdrawAmount = Number(parseFloat(amount).toFixed(6));
 
-        if (!withdrawAmount || withdrawAmount < 2) return res.status(400).json({ success: false, message: 'Minimum withdrawal amount is 2 USDT.' });
-        
-        // 🛑 አዲሱ የ BEP20 አድራሻ ማጣሪያ (Security Update) 🛑
+        if (!withdrawAmount || withdrawAmount < 2) {
+            return res.status(400).json({ success: false, message: 'Minimum withdrawal amount is 2 USDT.' });
+        }
+
         if (!destinationAddress || !/^0x[a-fA-F0-9]{40}$/.test(destinationAddress.trim())) {
             return res.status(400).json({ success: false, message: 'Invalid destination address. Must be a valid BEP20 (BSC) wallet address starting with 0x.' });
         }
 
         const safeDestination = destinationAddress.trim();
-
         const user = await User.findById(req.user.id).select('-kycData -avatar');
         if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
+        const availBalance = Number(Number(user.balance || 0).toFixed(6));
+        if (availBalance + 0.0001 < withdrawAmount) {
+            return res.status(400).json({
+                success: false,
+                message: `Insufficient available balance (${availBalance.toFixed(2)} USDT). Check if funds are locked in an active P2P Ad.`
+            });
+        }
+
+        const actualDeduct = Math.min(availBalance, withdrawAmount);
+
         const userDailyWithdrawn = user.dailyWithdrawnDate && new Date(user.dailyWithdrawnDate).toDateString() === new Date().toDateString() ? user.dailyWithdrawnAmount : 0;
-        if (userDailyWithdrawn + withdrawAmount > 5000) return res.status(400).json({ success: false, message: `Exceeds daily withdrawal limit.` });
+        if (userDailyWithdrawn + withdrawAmount > 5000) {
+            return res.status(400).json({ success: false, message: 'Exceeds daily withdrawal limit (5,000 USDT).' });
+        }
 
         const hasPasskey = await Passkey.exists({ userId: user._id });
 
@@ -1305,18 +1318,18 @@ app.post('/api/withdraw/request', verifyToken, financeLimiter, async (req, res) 
             return res.json({ success: true, requiresPasskeyPrompt: true, message: 'Security verification required.' });
         }
 
-        // 1. Passkey ተጠቅሞ ካረጋገጠ (ወዲያውኑ ወደ Pending ይገባል)
         if (hasPasskey && passkeyVerified && !useEmailFallback) {
-            const amountToSend = withdrawAmount - 1; // 1 USDT fee
+            const amountToSend = Number((withdrawAmount - 1).toFixed(6));
 
             const updatedUser = await User.findOneAndUpdate(
-                { 
-                    _id: user._id, 
-                    balance: { $gte: withdrawAmount }
+                {
+                    _id: user._id,
+                    balance: { $gte: actualDeduct - 0.0001 }
                 },
-                { 
-                    $inc: { balance: -withdrawAmount },$set: { 
-                        dailyWithdrawnAmount: userDailyWithdrawn + withdrawAmount, 
+                {
+                    $inc: { balance: -actualDeduct },
+                    $set: {
+                        dailyWithdrawnAmount: userDailyWithdrawn + withdrawAmount,
                         dailyWithdrawnDate: new Date()
                     }
                 },
@@ -1324,25 +1337,29 @@ app.post('/api/withdraw/request', verifyToken, financeLimiter, async (req, res) 
             );
 
             if (!updatedUser) {
-                return res.status(400).json({ success: false, message: 'Insufficient balance or request is processing. Please wait.' });
+                return res.status(400).json({ success: false, message: 'Insufficient available balance.' });
             }
 
-            await Transaction.create({ 
-                userId: user._id, 
-                email: user.email, 
-                type: 'withdrawal', 
-                amount: amountToSend, 
-                fee: 1, 
-                status: 'pending', 
-                destinationAddress: safeDestination 
+            if (updatedUser.balance < 0) {
+                await User.updateOne({ _id: user._id }, { $set: { balance: 0 } });
+                updatedUser.balance = 0;
+            }
+
+            await Transaction.create({
+                userId: user._id,
+                email: user.email,
+                type: 'withdrawal',
+                amount: amountToSend,
+                fee: 1,
+                status: 'pending',
+                destinationAddress: safeDestination
             });
-            
+
             notifyUser({ userId: user._id, email: user.email, title: 'Withdrawal Pending', message: `Your withdrawal of ${amountToSend.toFixed(2)} USDT is pending admin approval.`, type: 'withdrawal', link: 'wallet.html' });
 
             return res.json({ success: true, balance: updatedUser.balance, message: `Withdrawal requested successfully! Your ${amountToSend.toFixed(2)} USDT is pending admin approval.` });
         }
 
-        // 2. በኢሜይል ኦቲፒ (OTP) ከሆነ ኮድ ይላካል
         const otp = Math.floor(100000 + Math.random() * 900000).toString();
         await User.updateOne({ _id: user._id }, { $set: { verificationCode: otp, verificationCodeExpire: new Date(Date.now() + 10 * 60 * 1000) } });
 
@@ -1354,7 +1371,6 @@ app.post('/api/withdraw/request', verifyToken, financeLimiter, async (req, res) 
                 <h1 style="color: #f3c653; font-size: 38px; letter-spacing: 5px; margin: 20px 0;">${otp}</h1>
                 <p style="color: #b0b0b0;">Fee: 1.00 USDT | You will receive: ${(withdrawAmount - 1).toFixed(2)} USDT</p>
                 <p style="color: #b0b0b0; font-size: 11px; margin-top: 10px; word-break: break-all;">Destination: ${safeDestination}</p>
-                <p style="color: #f6465d; font-size: 12px; margin-top: 15px;">If you did not request this, secure your account immediately.</p>
             </div>
         </div>`;
 
@@ -1366,48 +1382,65 @@ app.post('/api/withdraw/request', verifyToken, financeLimiter, async (req, res) 
     }
 });
 
-
-// ✅ MANUAL WITHDRAWAL VERIFY OTP - NO AUTO TRANSFER ✅
+// ✅ MANUAL WITHDRAWAL VERIFY OTP - FIXED PRECISION ✅
 app.post('/api/withdraw/verify-otp', verifyToken, financeLimiter, async (req, res) => {
     try {
         const { otp, amount, destinationAddress } = req.body;
-        const withdrawAmount = parseFloat(amount);
-        if (!destinationAddress || isNaN(withdrawAmount) || withdrawAmount < 2) return res.status(400).json({ success: false, message: 'Invalid details.' });
+        const withdrawAmount = Number(parseFloat(amount).toFixed(6));
+        if (!destinationAddress || isNaN(withdrawAmount) || withdrawAmount < 2) {
+            return res.status(400).json({ success: false, message: 'Invalid details.' });
+        }
 
-        const amountToSend = withdrawAmount - 1;
+        const currentUser = await User.findById(req.user.id).select('balance verificationCode verificationCodeExpire email dailyWithdrawnAmount dailyWithdrawnDate');
+        if (!currentUser) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        // ⚡ ATOMIC VERIFY & DEDUCT (No Auto Transfer) ⚡
+        if (!currentUser.verificationCode || currentUser.verificationCode !== String(otp || '').trim() || new Date() > new Date(currentUser.verificationCodeExpire)) {
+            return res.status(400).json({ success: false, message: 'Invalid or expired OTP code.' });
+        }
+
+        const availBalance = Number(Number(currentUser.balance || 0).toFixed(6));
+        if (availBalance + 0.0001 < withdrawAmount) {
+            return res.status(400).json({ success: false, message: `Insufficient available balance (${availBalance.toFixed(2)} USDT).` });
+        }
+
+        const actualDeduct = Math.min(availBalance, withdrawAmount);
+        const amountToSend = Number((withdrawAmount - 1).toFixed(6));
+
         const user = await User.findOneAndUpdate(
-            { 
-                _id: req.user.id, 
-                verificationCode: otp, 
-                verificationCodeExpire: { $gt: new Date() },
-                balance: { $gte: withdrawAmount }
+            {
+                _id: req.user.id,
+                verificationCode: String(otp).trim(),
+                balance: { $gte: actualDeduct - 0.0001 }
             },
             {
-                $unset: { verificationCode: '', verificationCodeExpire: '' },$inc: { balance: -withdrawAmount }
+                $unset: { verificationCode: '', verificationCodeExpire: '' },
+                $inc: { balance: -actualDeduct }
             },
             { new: true, select: 'email balance dailyWithdrawnAmount dailyWithdrawnDate' }
         );
 
         if (!user) return res.status(400).json({ success: false, message: 'Invalid OTP or insufficient balance.' });
 
+        if (user.balance < 0) {
+            await User.updateOne({ _id: user._id }, { $set: { balance: 0 } });
+            user.balance = 0;
+        }
+
         const userDailyWithdrawn = user.dailyWithdrawnDate && new Date(user.dailyWithdrawnDate).toDateString() === new Date().toDateString() ? user.dailyWithdrawnAmount : 0;
         await User.updateOne({ _id: user._id }, { $set: { dailyWithdrawnAmount: userDailyWithdrawn + withdrawAmount, dailyWithdrawnDate: new Date() } });
 
-        // ትራንዛክሽኑን 'pending' አድርገን እንመዘግባለን
-        await Transaction.create({ 
-            userId: user._id, 
-            email: user.email, 
-            type: 'withdrawal', 
-            amount: amountToSend, 
-            fee: 1, 
-            status: 'pending', // ⚠️ Admin Approve እስኪያደርግ ይጠብቃል
-            destinationAddress: destinationAddress 
+        await Transaction.create({
+            userId: user._id,
+            email: user.email,
+            type: 'withdrawal',
+            amount: amountToSend,
+            fee: 1,
+            status: 'pending',
+            destinationAddress: destinationAddress.trim()
         });
 
         res.json({ success: true, balance: user.balance, message: `Verification successful! Withdrawal of ${amountToSend.toFixed(2)} USDT is pending admin approval.` });
-        
+
     } catch (error) {
         res.status(500).json({ success: false, message: 'Server error during verification.' });
     }
