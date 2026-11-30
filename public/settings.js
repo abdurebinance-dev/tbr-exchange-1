@@ -134,41 +134,58 @@ function handleImageUpload(event) {
 // 🚀 PASSKEY FUNCTIONS 🚀
 // ==========================================
 async function loadPasskeys() {
-    const container = document.getElementById("passkeys-list-container");
+    const container = document.getElementById('passkeys-list-container');
     if (!container) return;
-
     try {
         const token = localStorage.getItem("token") || localStorage.getItem("authToken");
-        const response = await fetch(`${API_BASE_URL}/api/passkey/list`, {
-            method: "GET",
-            headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` }
+        const res = await fetch(`${API_BASE_URL}/api/passkey/list`, {
+            headers: { 'Authorization': `Bearer ${token}` }
         });
-
-        if (response.ok) {
-            const data = await response.json();
-            const passkeys = data.passkeys || data;
-
-            if (!passkeys || passkeys.length === 0) {
-                container.innerHTML = `<div style="color: var(--text-muted); font-size: 13px; text-align: center; padding: 10px;">No passkeys added yet.</div>`;
-                return;
-            }
-
-            container.innerHTML = passkeys.map(pk => `
-                <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border-color);">
-                    <div style="display: flex; align-items: center; gap: 10px;">
-                        <i class="fa-solid fa-key" style="color: var(--accent-color);"></i>
-                        <div>
-                            <div style="font-size: 13px; font-weight: 500;">${pk.name || 'Device Passkey'}</div>
-                            <div style="font-size: 11px; color: var(--text-muted);">Added recently</div>
-                        </div>
+        const data = await res.json();
+        if (!data.success || !data.passkeys || data.passkeys.length === 0) {
+            container.innerHTML = `<div style="color: var(--text-muted); font-size: 13px; text-align: center; padding: 10px;">No passkeys added yet.</div>`;
+            return;
+        }
+        container.innerHTML = data.passkeys.map(pk => {
+            const addedDate = pk.createdAt 
+                ? new Date(pk.createdAt).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                : 'Added recently';
+            return `
+            <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,0.06);">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <i class="fa-solid fa-key" style="color: #FCD535;"></i>
+                    <div>
+                        <div style="font-size: 13px; font-weight: 600; color: #fff;">${pk.deviceName || 'Device Passkey'}</div>
+                        <div style="font-size: 11px; color: var(--text-muted);">${addedDate}</div>
                     </div>
                 </div>
-            `).join('');
+                <button onclick="deletePasskey('${pk._id}')" style="background: rgba(246,70,93,0.12); color: #f6465d; border: 1px solid rgba(246,70,93,0.3); padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;">
+                    <i class="fa-solid fa-trash"></i> Delete
+                </button>
+            </div>`;
+        }).join('');
+    } catch (e) {
+        container.innerHTML = `<div style="color: #f6465d; font-size: 12px; text-align: center;">Failed to load passkeys.</div>`;
+    }
+}
+
+async function deletePasskey(id) {
+    if (!confirm("Delete this passkey?")) return;
+    try {
+        const token = localStorage.getItem("token") || localStorage.getItem("authToken");
+        const res = await fetch(`${API_BASE_URL}/api/passkey/${id}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        const data = await res.json();
+        if (data.success) {
+            showToast("Passkey deleted.");
+            loadPasskeys();
         } else {
-            container.innerHTML = `<div style="color: var(--text-muted); font-size: 13px; text-align: center; padding: 10px;">No passkeys found.</div>`;
+            showToast(data.message || "Failed to delete passkey.");
         }
-    } catch (error) {
-        container.innerHTML = `<div style="color: var(--text-muted); font-size: 13px; text-align: center; padding: 10px;">Ready to add new passkeys.</div>`;
+    } catch (e) {
+        showToast("Error deleting passkey.");
     }
 }
 

@@ -11,6 +11,17 @@ const multer = require('multer');
 const axios = require('axios');
 const { ethers } = require('ethers');
 
+const {
+    generateRegistrationOptions,
+    verifyRegistrationResponse,
+    generateAuthenticationOptions,
+    verifyAuthenticationResponse
+} = require('@simplewebauthn/server');
+
+const RP_NAME = 'TBR Exchange';
+const RP_ID = 'tbrexchange.com';
+const EXPECTED_ORIGINS = ['https://tbrexchange.com', 'https://www.tbrexchange.com', 'https://tbr-exchange-backend.onrender.com'];
+
 const VirtualCard = require('./models/VirtualCard');
 
 const upload = multer({ dest: 'uploads/' });
@@ -2856,58 +2867,108 @@ function toBase64Url(buffer) {
     return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
 }
 
-app.post('/api/passkey/login-options', async (req, res) => {
+app.post('/api/passkey/login-options', authLimiter, async (req, res) => {
     try {
-        const challenge = crypto.randomBytes(32);
-        const encodedChallenge = toBase64Url(challenge);
-        passkeyChallenges['latest_challenge'] = encodedChallenge;
-
-        res.json({
-            success: true,
-            options: {
-                challenge: encodedChallenge,
-                timeout: 60000,
-                rpId: 'tbrexchange.com',
-                userVerification: "required"
-            }
+        const options = await generateAuthenticationOptions({
+            rpID: RP_ID,
+            userVerification: 'required'
         });
+
+        passkeyChallenges[options.challenge] = { exp: Date.now() + 2 * 60 * 1000 };
+        res.json({ success: true, options });
     } catch (error) {
         console.error('Passkey Login Options Error:', error);
         res.status(500).json({ success: false, message: 'Server error generating passkey options.' });
     }
 });
 
-app.post('/api/passkey/login-verify', async (req, res) => {
-    return res.status(403).json({ success: false, message: 'Disabled for security.' });
-});
-app.post('/api/passkey/register-options', verifyToken, async (req, res) => {
+app.post('/api/passkey/login-verify', authLimiter, async (req, res) => {
     try {
-        const user = await User.findById(req.user.id).select('email fullName').lean();
-        if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+        const credential = req.body;
+        if (!credential || !credential.id || !credential.response) {
+            return res.status(400).json({ success: false, message: 'Invalid passkey payload.' });
+        }
 
-        const challenge = crypto.randomBytes(32);
-        const encodedChallenge = toBase64Url(challenge);
-        const encodedUserId = toBase64Url(Buffer.from(user._id.toString()));
+        const clientData = JSON.parse(Buffer.from(credential.response.clientDataJSON, 'base64url').toString('utf8'));
+        const challengeEntry = passkeyChallenges[clientData.challenge];
+        if (!challengeEntry || Date.now() > challengeEntry.exp) {
+            return res.status(400).json({ success: false, message: 'Challenge expired or invalid.' });
+        }
+        delete passkeyChallenges[clientData.challenge];
+
+        const passkeyDoc = await Passkey.findOne({ credentialId: credential.id });
+        if (!passkeyDoc) {
+            return res.status(400).json({ success: false, message: 'Passkey not recognized.' });
+        }
+
+        const verification = await verifyAuthenticationResponse({
+            response: credential,
+            expectedChallenge: clientData.challenge,
+            expectedOrigin: EXPECTED_ORIGINS,
+            expectedRPID: RP_ID,
+            authenticator: {
+                credentialID: Buffer.from(passkeyDoc.credentialId, 'base64url'),
+                credentialPublicKey: Buffer.from(passkeyDoc.credentialPublicKey, 'base64url'),
+                counter: passkeyDoc.counter || 0
+            },
+            requireUserVerification: true
+        });
+
+        if (!verification.verified) {
+            return res.status(403).json({ success: false, message: 'Cryptographic passkey signature invalid!' });
+        }
+
+        passkeyDoc.counter = verification.authenticationInfo.newCounter;
+        await passkeyDoc.save();
+
+        const user = await User.findById(passkeyDoc.userId).select('_id email fullName isAdmin role isBanned userId numericId').lean();
+        if (!user || user.isBanned) {
+            return res.status(403).json({ success: false, message: 'User not found or banned.' });
+        }
+
+        const token = jwt.sign(
+            { id: user._id, _id: user._id, email: user.email, userId: user.userId, numericId: user.numericId, isAdmin: user.isAdmin, role: user.role },
+            JWT_SECRET,
+            { expiresIn: '7d' }
+        );
 
         res.json({
             success: true,
-            options: {
-                challenge: encodedChallenge,
-                rp: { name: "TBR Exchange", id: 'tbrexchange.com' },
-                user: {
-                    id: encodedUserId,
-                    name: user.email,
-                    displayName: user.fullName || user.email
-                },
-                pubKeyCredParams: [{ alg: -7, type: "public-key" }, { alg: -257, type: "public-key" }],
-                timeout: 60000,
-                attestation: "none",
-                authenticatorSelection: {
-                    userVerification: "required",
-                    residentKey: "required"
-                }
+            token,
+            redirectUrl: 'dashboard.html',
+            user: { id: user._id, _id: user._id, email: user.email, fullName: user.fullName }
+        });
+    } catch (error) {
+        console.error('Passkey Login Verify Error:', error);
+        res.status(403).json({ success: false, message: 'Passkey verification failed.' });
+    }
+});
+
+app.post('/api/passkey/register-options', verifyToken, async (req, res) => {
+    try {
+        const user = await User.findById(req.user.id).select('_id email fullName').lean();
+        if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+        const userPasskeys = await Passkey.find({ userId: user._id }).lean();
+        const options = await generateRegistrationOptions({
+            rpName: RP_NAME,
+            rpID: RP_ID,
+            userID: new TextEncoder().encode(String(user._id)),
+            userName: user.email,
+            userDisplayName: user.fullName || user.email,
+            attestationType: 'none',
+            excludeCredentials: userPasskeys.map(pk => ({
+                id: pk.credentialId,
+                type: 'public-key'
+            })),
+            authenticatorSelection: {
+                residentKey: 'required',
+                userVerification: 'required'
             }
         });
+
+        passkeyChallenges[`reg_${user._id}`] = { challenge: options.challenge, exp: Date.now() + 5 * 60 * 1000 };
+        res.json({ success: true, options });
     } catch (error) {
         console.error('Register Options Error:', error);
         res.status(500).json({ success: false, message: 'Server error generating registration options.' });
@@ -2916,22 +2977,44 @@ app.post('/api/passkey/register-options', verifyToken, async (req, res) => {
 
 app.post('/api/passkey/register-verify', verifyToken, async (req, res) => {
     try {
-        const { id, rawId } = req.body;
-        const userId = req.user.id;
+        const userId = String(req.user.id);
+        const saved = passkeyChallenges[`reg_${userId}`];
+        if (!saved || Date.now() > saved.exp) {
+            return res.status(400).json({ success: false, message: 'Registration session expired. Try again.' });
+        }
 
-        const existingPasskey = await Passkey.findOne({ credentialId: id }).lean();
+        const verification = await verifyRegistrationResponse({
+            response: req.body,
+            expectedChallenge: saved.challenge,
+            expectedOrigin: EXPECTED_ORIGINS,
+            expectedRPID: RP_ID,
+            requireUserVerification: true
+        });
+
+        delete passkeyChallenges[`reg_${userId}`];
+
+        if (!verification.verified || !verification.registrationInfo) {
+            return res.status(400).json({ success: false, message: 'Passkey verification failed.' });
+        }
+
+        const { credentialID, credentialPublicKey, counter, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+        const encodedId = typeof credentialID === 'string' ? credentialID : Buffer.from(credentialID).toString('base64url');
+        const encodedPubKey = Buffer.from(credentialPublicKey).toString('base64url');
+
+        const existingPasskey = await Passkey.findOne({ credentialId: encodedId }).lean();
         if (existingPasskey) {
             return res.status(400).json({ success: false, message: 'Passkey already registered on this device.' });
         }
 
-        const newPasskey = new Passkey({
-            userId: userId,
-            credentialId: id,
-            credentialPublicKey: rawId,
-            counter: 0
+        await Passkey.create({
+            userId,
+            credentialId: encodedId,
+            credentialPublicKey: encodedPubKey,
+            counter: counter || 0,
+            deviceType: credentialDeviceType || 'Device Passkey',
+            backedUp: Boolean(credentialBackedUp)
         });
 
-        await newPasskey.save();
         res.json({ success: true, message: 'Passkey registered successfully.' });
     } catch (error) {
         console.error('Register Verify Error:', error);
