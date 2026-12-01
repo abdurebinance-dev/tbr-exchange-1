@@ -26,7 +26,6 @@
             color: var(--text-main);
         }
 
-        /* Navbar */
         .navbar {
             display: flex;
             align-items: center;
@@ -103,7 +102,6 @@
             gap: 10px;
         }
 
-        /* Loading Spinner */
         #main-loader {
             display: flex;
             justify-content: center;
@@ -115,7 +113,6 @@
             gap: 10px;
         }
 
-        /* Top 3 Podium Image Style */
         .podium-container {
             display: flex;
             justify-content: center;
@@ -206,7 +203,6 @@
             margin-top: 6px;
         }
 
-        /* Table Styling for Ranks 4+ */
         .table-container {
             background-color: var(--bg-card);
             border-radius: 12px;
@@ -288,7 +284,6 @@
         .usdt-text { color: var(--gold); font-size: 12px; margin-left: 3px; }
         .rate-td { color: #0ecb81; font-weight: 600; }
 
-        /* Mobile Responsive */
         @media (max-width: 768px) {
             .navbar { padding: 15px 20px; }
             .nav-links { display: none; } 
@@ -369,120 +364,6 @@
         </div>
     </div>
 
-    <script>
-        document.addEventListener('DOMContentLoaded', () => {
-            const cachedData = localStorage.getItem('tbr_leaderboard_data');
-            if (cachedData) {
-                try {
-                    renderLeaderboardUI(JSON.parse(cachedData));
-                } catch(e) {}
-            } else {
-                document.getElementById('main-loader').style.display = 'flex';
-            }
-            
-            fetchLeaderboardFresh();
-        });
-
-        async function fetchLeaderboardFresh() {
-            const token = localStorage.getItem('token') || sessionStorage.getItem('token');
-            if (!token) {
-                window.location.href = 'signin.html';
-                return;
-            }
-
-            try {
-                const response = await fetch('/api/leaderboard', {
-                    method: 'GET',
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
-                
-                const result = await response.json();
-                
-                if (result.success && result.data) {
-                    localStorage.setItem('tbr_leaderboard_data', JSON.stringify(result.data));
-                    renderLeaderboardUI(result.data);
-                }
-            } catch (error) {
-                console.error('Failed to fetch fresh leaderboard:', error);
-                if (!localStorage.getItem('tbr_leaderboard_data')) {
-                    document.getElementById('main-loader').innerHTML = 'Failed to load leaderboard.';
-                    document.getElementById('main-loader').style.color = '#f6465d';
-                }
-            }
-        }
-
-        function renderLeaderboardUI(data) {
-            document.getElementById('main-loader').style.display = 'none';
-
-            if (data.length > 0) {
-                const top3 = data.slice(0, 3);
-                const rest = data.slice(3);
-
-                const podiumContainer = document.getElementById('podium-container');
-                if (top3.length > 0) {
-                    podiumContainer.style.display = 'flex';
-                    podiumContainer.innerHTML = '';
-                    
-                    top3.forEach(trader => {
-                        let rankClass = trader.rank === 1 ? 'rank-1' : trader.rank === 2 ? 'rank-2' : 'rank-3';
-                        const avatarSrc = trader.avatar || `https://ui-avatars.com/api/?name=TR&background=181a20&color=f0b90b&bold=true`;
-                        
-                        const topDecorator = trader.rank === 1 
-                            ? '<i class="fa-solid fa-crown podium-crown"></i>' 
-                            : `<div class="podium-number">${trader.rank}</div>`;
-
-                        podiumContainer.innerHTML += `
-                            <div class="podium-profile ${rankClass}">
-                                ${trader.rank !== 1 ? topDecorator : ''}
-                                <div class="avatar-wrapper">
-                                    ${trader.rank === 1 ? topDecorator : ''}
-                                    <img src="${avatarSrc}" loading="lazy" class="podium-avatar" onerror="this.src='https://ui-avatars.com/api/?name=TR&background=181a20&color=f0b90b'">
-                                </div>
-                                <div class="podium-name">${trader.name}</div>
-                                <!-- Volume multiplied by 10 below -->
-                                <div class="podium-score">${(Number(trader.volume) * 10).toLocaleString('en-US', {minimumFractionDigits: 2})}</div>
-                            </div>
-                        `;
-                    });
-                }
-
-                const tableWrapper = document.getElementById('table-wrapper');
-                const tbody = document.getElementById('leaderboard-body');
-                
-                if (rest.length > 0) {
-                    tableWrapper.style.display = 'block';
-                    tbody.innerHTML = '';
-                    
-                    rest.forEach(trader => {
-                        const avatarSrc = trader.avatar || `https://ui-avatars.com/api/?name=TR&background=181a20&color=f0b90b&bold=true`;
-                        const verifiedHtml = (trader.kycStatus === 'verified' || trader.kycStatus === 'approved') 
-                            ? `<span class="verified-badge"><i class="fa-solid fa-check"></i></span>` : '';
-
-                        const row = document.createElement('tr');
-                        row.innerHTML = `
-                            <td><div class="rank-circle">${trader.rank}</div></td>
-                            <td>
-                                <div class="trader-info-table">
-                                    <img src="${avatarSrc}" loading="lazy" class="table-avatar" onerror="this.src='https://ui-avatars.com/api/?name=TR&background=181a20&color=f0b90b'">
-                                    <div style="font-weight:600; color:var(--text-main); display:flex; align-items:center;">
-                                        ${trader.name} ${verifiedHtml}
-                                    </div>
-                                </div>
-                            </td>
-                            <!-- Volume multiplied by 10 below -->
-                            <td class="volume-td">${(Number(trader.volume) * 10).toLocaleString('en-US', {minimumFractionDigits: 2})} <span class="usdt-text">USDT</span></td>
-                            <td style="color:var(--text-main); font-weight:500;">${trader.tradesCount}</td>
-                            <td class="rate-td">${trader.completionRate}</td>
-                        `;
-                        tbody.appendChild(row);
-                    });
-                }
-            } else {
-                document.getElementById('podium-container').style.display = 'none';
-                document.getElementById('table-wrapper').style.display = 'block';
-                document.getElementById('leaderboard-body').innerHTML = '<tr><td colspan="5" style="text-align:center; padding: 40px; color:var(--text-muted);">No trading data available yet.</td></tr>';
-            }
-        }
-    </script>
+    <script src="leaderboard.js"></script>
 </body>
 </html>
