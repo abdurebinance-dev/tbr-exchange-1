@@ -962,6 +962,11 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         };
 
+        const pasteSignupBtn = document.getElementById('pasteSignupBtn');
+        if (pasteSignupBtn) {
+            pasteSignupBtn.addEventListener('click', () => window.pasteSignupCode());
+        }
+
         // የ 10 ደቂቃ ቆጣሪ (Expiration Timer)
         let expireSeconds = 600;
         const expireTimerEl = document.getElementById('expireTimer');
