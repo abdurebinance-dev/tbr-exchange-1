@@ -594,6 +594,11 @@ document.addEventListener("DOMContentLoaded", () => {
             }
         };
 
+        const pasteLoginBtn = document.getElementById('pasteLoginBtn');
+        if (pasteLoginBtn) {
+            pasteLoginBtn.addEventListener('click', () => window.pasteCode());
+        }
+
         // የ 10 ደቂቃ ቆጣሪ
         let expireTimeLeft = 10 * 60; 
         const expireTimerDisplay = document.getElementById('expireTimer');
