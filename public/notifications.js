@@ -300,5 +300,6 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {}
 
     fetchAndBuildAllNotifications();
+    markAllNotificationsRead();
     setInterval(fetchAndBuildAllNotifications, 4000);
 });
