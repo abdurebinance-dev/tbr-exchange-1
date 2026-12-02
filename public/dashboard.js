@@ -385,3 +385,168 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!document.hidden) fetchAndSyncNow();
     });
 })();
+
+// 🔴 6. Real-Time Notification Badge, Pop-up & Sound Alert 🔴
+(function initDashboardNotifications() {
+    const API_BASE = window.location.hostname.includes('localhost')
+        ? ''
+        : 'https://tbr-exchange-backend.onrender.com';
+
+    let seenToastIds = new Set(JSON.parse(localStorage.getItem('tbr_seen_toast_ids') || '[]'));
+    let initialLoadDone = false;
+    let lastUnreadCount = -1;
+    let audioCtx = null;
+
+    function unlockAudio() {
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            if (!audioCtx) audioCtx = new Ctx();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        } catch (e) {}
+    }
+    ['click', 'touchstart', 'keydown'].forEach(ev => {
+        document.addEventListener(ev, unlockAudio, { once: true, passive: true });
+    });
+
+    function playNotificationSound() {
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            if (!audioCtx) audioCtx = new Ctx();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            const now = audioCtx.currentTime;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(880, now);
+            osc.frequency.setValueAtTime(1174.66, now + 0.12);
+
+            gain.gain.setValueAtTime(0.001, now);
+            gain.gain.exponentialRampToValueAtTime(0.25, now + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start(now);
+            osc.stop(now + 0.48);
+        } catch (e) {}
+    }
+
+    function getNotifIcon(type) {
+        if (type === 'deposit') return '<i class="fa-solid fa-arrow-down" style="color:#0ecb81;"></i>';
+        if (type === 'withdrawal') return '<i class="fa-solid fa-arrow-up" style="color:#f6465d;"></i>';
+        if (type === 'transfer') return '<i class="fa-solid fa-paper-plane" style="color:#3b82f6;"></i>';
+        if (type === 'trade') return '<i class="fa-solid fa-right-left" style="color:#f0b90b;"></i>';
+        return '<i class="fa-solid fa-bell" style="color:#f0b90b;"></i>';
+    }
+
+    // 1. ደወሉ (Bell) ላይ ቀይ ቁጥር (Badge) መለጠፍ
+    function attachBellBadge() {
+        const bellLink = document.getElementById('navbarBellLink') || document.querySelector('a[href*="notifications"]');
+        if (!bellLink) return;
+        bellLink.style.position = 'relative';
+        bellLink.style.display = 'inline-flex';
+        bellLink.style.alignItems = 'center';
+
+        if (!bellLink.querySelector('.tbr-bell-badge')) {
+            const badge = document.createElement('span');
+            badge.className = 'tbr-bell-badge';
+            badge.innerText = '0';
+            bellLink.appendChild(badge);
+        }
+    }
+
+    function updateBadgeCount(count) {
+        attachBellBadge();
+        document.querySelectorAll('.tbr-bell-badge').forEach(b => {
+            if (count > 0) {
+                b.innerText = count > 99 ? '99+' : String(count);
+                b.style.display = 'inline-flex';
+            } else {
+                b.style.display = 'none';
+            }
+        });
+    }
+
+    // 2. Pop-up ማውጣት እና ድምፅ ማሰማት
+    function showNotificationPopup(notif) {
+        let container = document.getElementById('tbrCompactToastContainer');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'tbrCompactToastContainer';
+            document.body.appendChild(container);
+        }
+
+        const toast = document.createElement('div');
+        toast.className = 'tbr-compact-toast';
+        toast.addEventListener('click', () => {
+            window.location.href = notif.link || 'notifications.html';
+        });
+        toast.innerHTML = `
+            <div class="tbr-toast-icon">${getNotifIcon(notif.type)}</div>
+            <div style="flex:1; min-width:0;">
+                <div class="tbr-toast-title">${notif.title}</div>
+                <div class="tbr-toast-msg">${notif.message}</div>
+            </div>
+        `;
+        container.appendChild(toast);
+        playNotificationSound();
+
+        setTimeout(() => {
+            toast.style.opacity = '0';
+            setTimeout(() => toast.remove(), 260);
+        }, 5500);
+    }
+
+    // 3. በየ 4 ሰከንዱ አዲስ Notification መኖሩን መፈተሽ
+    async function checkNotificationsLive() {
+        try {
+            const token = (localStorage.getItem('token') || localStorage.getItem('authToken') || '').replace(/^Bearer\s+/i, '').trim();
+            if (!token) return;
+
+            const email = (localStorage.getItem('userEmail') || localStorage.getItem('email') || '').trim();
+            const userId = (localStorage.getItem('userId') || '').trim();
+            const params = new URLSearchParams();
+            if (email) params.set('email', email);
+            if (userId) params.set('userId', userId);
+            params.set('t', Date.now());
+
+            const res = await fetch(`${API_BASE}/api/notifications?${params.toString()}`, {
+                headers: { 'Authorization': `Bearer ${token}` },
+                cache: 'no-store'
+            });
+            if (!res.ok) return;
+
+            const json = await res.json();
+            if (!json || !json.success) return;
+
+            const unreadCount = Number(json.unreadCount || 0);
+            const allList = json.allNotifications || [];
+
+            updateBadgeCount(unreadCount);
+
+            if (allList.length > 0) {
+                const newest = allList[0];
+                const newestId = String(newest._id);
+                if (!seenToastIds.has(newestId)) {
+                    if (initialLoadDone && !newest.isRead) {
+                        showNotificationPopup(newest);
+                    }
+                    allList.slice(0, 20).forEach(n => seenToastIds.add(String(n._id)));
+                    localStorage.setItem('tbr_seen_toast_ids', JSON.stringify([...seenToastIds].slice(-50)));
+                }
+            } else if (initialLoadDone && lastUnreadCount >= 0 && unreadCount > lastUnreadCount) {
+                playNotificationSound();
+            }
+
+            lastUnreadCount = unreadCount;
+            initialLoadDone = true;
+        } catch (e) {}
+    }
+
+    attachBellBadge();
+    checkNotificationsLive();
+    setInterval(checkNotificationsLive, 4000);
+})();
